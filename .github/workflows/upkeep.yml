@@ -1,0 +1,197 @@
+---
+name: Repository Upkeep
+
+on:
+  #XXX#schedule:
+  #  # Every Sunday morning (UTC)
+  #  - cron: '0 7 * * 0'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        type: boolean
+        default: true
+        description: Do not modify repository state
+  push: #XXX
+
+# A release tag in this repo can have one of the following statuses:
+#
+# * dupe - Google has tarballs for it, and ours is a perfect match
+# * diff - Google has tarballs for it, and ours is (trivially) different
+# * sole - Google has no tarballs for it; we are the sole source
+# * none - We have no tarballs for it
+
+env:
+  #XXX#DO_IT: ${{inputs.dry-run && '/bin/true' || ''}}
+  DO_IT: /bin/true
+  GH_TOKEN: ${{ github.token }}
+  # Ages are specified in days
+  MIN_AGE: 14
+  MAX_AGE_DUPE:  60
+  MAX_AGE_DIFF: 120
+  MAX_AGE_SOLE: 360
+  MAX_AGE_NONE:  21
+
+jobs:
+  maint:
+    runs-on: ubuntu-slim
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          #XXX#repository: chromium-linux-tarballs/chromium-tarballs  #XXX
+          #XXX#token: ${{ github.token }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fetch Git notes
+        run: |
+          exec 2>&1; set -x
+          git fetch origin refs/notes/commits:refs/notes/commits
+
+      - name: Configure Git
+        run: |
+          exec 2>&1; set -x
+          git config --global user.name "Chromium Bot"
+          git config --global user.email "chromium@gentoo.org"
+
+      - name: Scan repository tags and releases
+        id: scan
+        run: |
+          exec 2>&1
+          tags_all=$(git tag -l --sort=version:refname | grep -P '^(\d{1,4}\.){3}\d{1,4}$')
+          echo "Repository has $(echo "$tags_all" | wc -l) release tags."
+          echo tags-all=$tags_all >> $GITHUB_OUTPUT
+          tags_to_classify=
+          for tag in $tags_all
+          do
+              git notes list $tag >/dev/null 2>&1 \
+              || tags_to_classify="$tags_to_classify$tag "
+          done
+          echo "Of those, $(echo "$tags_to_classify" | wc -w) need classification."
+          echo tags-to-classify=$tags_to_classify >> $GITHUB_OUTPUT
+          rels_all=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          echo "Repository has $(echo "$rels_all" | wc -l) releases."
+          echo releases-all=$rels_all >> $GITHUB_OUTPUT
+
+      - name: Classify tags as needed
+        env:
+          TAGS_TO_CLASSIFY: ${{steps.scan.outputs.tags-to-classify}}
+        run: |
+          exec 2>&1
+          GITHUB_REPOSITORY=chromium-linux-tarballs/chromium-tarballs  #XXX
+          for tag in $TAGS_TO_CLASSIFY
+          do
+              status=
+              rm -f tmp.hashes-*
+              if [ -z "$status" ]
+              then
+                  url=https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/chromium-$tag-linux.tar.xz.hashes
+                  ret=0
+                  curl --fail --location --max-time 10 --no-progress-meter --output tmp.hashes-ours $url >/dev/null 2>&1 || ret=$?
+                  case $ret in
+                      0) ;;
+                      22) status=none ;;
+                      *) status=ERROR-H1 ;;
+                  esac
+              fi
+              if [ -z "$status" ]
+              then
+                  url=https://commondatastorage.googleapis.com/chromium-browser-official/chromium-$tag-lite.tar.xz.hashes
+                  ret=0
+                  curl --fail --max-time 10 --no-progress-meter --output tmp.hashes-google $url >/dev/null 2>&1 || ret=$?
+                  case $ret in
+                      0) ;;
+                      22) status=sole ;;
+                      *) status=ERROR-H2 ;;
+                  esac
+              fi
+              if [ -z "$status" ]
+              then
+                  hash_ours=$(  awk '/^sha512/ { print $2 }' tmp.hashes-ours)
+                  hash_google=$(awk '/^sha512/ { print $2 }' tmp.hashes-google)
+                  if [ "_$hash_ours" = "_$hash_google" ]
+                  then
+                      status=dupe
+                  else
+                      status=diff
+                  fi
+              fi
+              case "$status" in
+                  ERROR-*) echo "warning: failed to classify $tag ($status)" ;;
+                  "") echo "error: ???"; exit 1 ;;
+                  *)
+                  printf '%s\t%s\n' $status $tag
+                  git notes add -m status=$status $tag
+                  ;;
+              esac
+          done
+          echo " "
+          (set -x; $DO_IT git push origin refs/notes/commits)
+
+      - name: Delete old tags/releases per expiration policy
+        env:
+          RELEASES_ALL: ${{steps.scan.outputs.releases-all}}
+          TAGS_ALL: ${{steps.scan.outputs.tags-all}}
+        run: |
+          exec 2>&1
+          echo $RELEASES_ALL | tr " " '\n' > tmp.releases
+          t_now=$(date '+%s')
+          dt_min=$((MIN_AGE * 86400))
+          rels_to_delete=
+          tags_to_delete=
+          for tag in $TAGS_ALL
+          do
+              tag_desc=$(git tag -l --format='%(contents:subject)' $tag)
+              git notes list $tag >/dev/null 2>&1 || continue
+              status=$(git notes show $tag | sed -n 's/^status=// p')
+              # Note: This is the time when the tag (in this repo) was
+              # created, NOT the starttime of Google's release
+              t_tag=$(git tag -l --format='%(taggerdate:unix)' $tag)
+              test $((t_now - t_tag >= dt_min)) -ne 0 || continue
+              dt_max=0
+              case "$status" in
+                  dupe) dt_max=$((MAX_AGE_DUPE * 86400)) ;;
+                  diff) dt_max=$((MAX_AGE_DIFF * 86400)) ;;
+                  sole) dt_max=$((MAX_AGE_SOLE * 86400)) ;;
+                  none) dt_max=$((MAX_AGE_NONE * 86400)) ;;
+                  "") ;;
+              esac
+              test $dt_max -ne 0 || continue
+              if [ $((t_now - t_tag > dt_max)) -ne 0 ]
+              then
+                  #echo "  $tag - $(date -R -d @$t_tag -u)"
+                  echo "old: $tag_desc"
+                  tags_to_delete="$tags_to_delete $tag"
+                  if grep -Fqx $tag tmp.releases
+                  then
+                      rels_to_delete="$rels_to_delete $tag"
+                  else
+                      echo "warning: $tag has no associated release"
+                  fi
+              fi
+          done
+          echo " "
+          if [ -n "$rels_to_delete" ]
+          then
+              (set -x; $DO_IT gh release delete -y $rels_to_delete)
+          fi
+          if [ -n "$tags_to_delete" ]
+          then
+              (set -x; $DO_IT git push --delete origin $tags_to_delete)
+              (set -x; $DO_IT git tag -d $tags_to_delete)
+          fi
+
+      - name: Check for releases with no associated tag
+        env:
+          RELEASES_ALL: ${{steps.scan.outputs.releases-all}}
+        run: |
+          for rel in $RELEASES_ALL
+          do
+              echo "Release tag: $rel"
+          done
+
+
+
+
+
+# end upkeep.yml
